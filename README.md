@@ -38,7 +38,13 @@ und registrieren: `xdg-mime default moodle-tui-login.desktop x-scheme-handler/mo
 - `moodle login` – Anmeldung über RWTH-SSO im Browser; das Token landet in `~/.config/moodle-tui/token`.
 - `moodle` – Übersicht (Kurse mit ● für Neues, Fristen, Mitteilungen), Enter öffnet einen Kurs, `o` im Browser.
 - `c` – optional: Chat mit Claude über den Kursinhalt. Nur aktiv, wenn die `claude`-CLI installiert ist; sonst (oder mit `MOODLE_TUI_CHAT=0`) fehlt die Taste einfach.
-- `moodle dump …` – rein lesender Zugriff für Skripte.
+- `/` – Suche in der fokussierten Liste bzw. im Kursbaum (auch in zugeklappten Abschnitten), `n`: nächster Treffer.
+- Reiter „Noten“ (←/→ oder Klick): Gesamtnote je Kurs, daneben die Einzelbewertungen.
+- Fristen zeigen bei Aufgaben den Abgabestatus (✅ abgegeben, ✏ Entwurf, ❌ offen).
+- `s` oder `moodle sync [KURS-ID …]` – alle Kursdateien (auch Aufgaben-Anhänge) nach `~/Moodle` laden
+  (anderer Ort: `MOODLE_SYNC_DIR`). Nur Neues und Geändertes; die alte Fassung bleibt als `name.alt-DATUM.ext` liegen.
+- `moodle dump …` – rein lesender Zugriff für Skripte, u. a. `dump grades` und
+  `dump ics > fristen.ics` (Fristen für den Kalender).
 
 Dateien werden nach `~/.cache/moodle-tui/files` geladen und in der TUI angezeigt: Bilder und PDF-Seiten als Bild
 (kitty; JPEG & Co. über `vipsthumbnail` oder `ffmpeg`, PDF über `pdftoppm`), sonst PDF-Text (`pdftotext`) bzw. Textdateien.

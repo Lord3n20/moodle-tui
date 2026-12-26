@@ -14,8 +14,11 @@ def main():
     if args[:1] == ["dump"]:
         from .dump import main as dump
         return dump(args[1:])
+    if args[:1] == ["sync"]:
+        from .sync import main as sync
+        return sync(args[1:])
     if args:
-        print("Aufruf: moodle [login | handle-url URL | dump …]")
+        print("Aufruf: moodle [login | handle-url URL | dump … | sync [KURS-ID …]]")
         return 2
     if not load_token():
         from .login import login

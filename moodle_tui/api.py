@@ -5,6 +5,8 @@ import http.client
 import json
 import os
 import ssl
+import tempfile
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -39,6 +41,26 @@ def save_token(token):
     TOKEN_FILE.touch(mode=0o600)
     TOKEN_FILE.chmod(0o600)
     TOKEN_FILE.write_text(token + "\n")
+
+
+def state_label(status):
+    return {"submitted": "✅ abgegeben", "draft": "✏ Entwurf", "new": "❌ nicht abgegeben",
+            "reopened": "❌ erneut offen", None: "❌ nicht abgegeben"}.get(status, status)
+
+
+def write_atomic(path, text):
+    """Erst daneben schreiben, dann umbenennen – nie halbe Dateien (auch bei parallelen Aufrufen)."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def file_cache_path(courseid, f):
+    """Cache-Ort einer Kursdatei; der URL-Hash hält gleichnamige Dateien verschiedener Module auseinander."""
+    url = f["fileurl"].split("?")[0]
+    name = Path(f["filename"]).name or "Datei"
+    return CACHE_DIR / "files" / str(courseid) / hashlib.md5(url.encode()).hexdigest()[:10] / name
 
 
 _local = threading.local()
@@ -116,16 +138,20 @@ class Moodle:
                 "moodlewssettingfilter": "true", "moodlewssettinglang": "de", **_flatten(params)}
         try:
             result = json.loads(request(f"{SITE}/webservice/rest/server.php", data).read())
-        except NET_ERRORS:
-            if cache.exists():
+        except (*NET_ERRORS, ValueError) as e:  # ValueError: Wartungsseite o. Ä. statt JSON
+            try:
                 return json.loads(cache.read_text())
+            except (OSError, ValueError):
+                pass
+            if isinstance(e, ValueError):
+                raise MoodleError("Moodle antwortet nicht wie erwartet (Wartung?).", "invalid")
             raise MoodleError("Keine Verbindung zu Moodle.", "offline")
         if isinstance(result, dict) and "exception" in result:
             code = result.get("errorcode", "")
             if code in ("invalidtoken", "accessexception"):
                 raise NotLoggedIn("Anmeldung abgelaufen – `moodle login` ausführen.", code)
             raise MoodleError(result.get("message", "Unbekannter Fehler"), code)
-        cache.write_text(json.dumps(result))
+        write_atomic(cache, json.dumps(result))
         return result
 
     @property
@@ -157,10 +183,24 @@ class Moodle:
     def mark_notification_read(self, notification_id):
         self.call("core_message_mark_notification_read", notificationid=notification_id)
 
+    # --- Noten -----------------------------------------------------------
+
+    def course_grades(self):
+        """Gesamtnote je Kurs: {Kurs-ID: Text}."""
+        res = self.call("gradereport_overview_get_course_grades", userid=self.userid)
+        return {g["courseid"]: g.get("grade") or "-" for g in res["grades"]}
+
+    def grade_items(self, courseid):
+        res = self.call("gradereport_user_get_grade_items", courseid=courseid, userid=self.userid)
+        return res["usergrades"][0]["gradeitems"] if res["usergrades"] else []
+
     # --- Kursinhalte -----------------------------------------------------
 
     def course_by_id(self, courseid):
-        return self.call("core_course_get_courses_by_field", field="id", value=courseid)["courses"][0]
+        courses = self.call("core_course_get_courses_by_field", field="id", value=courseid)["courses"]
+        if not courses:
+            raise MoodleError(f"Kurs {courseid} nicht gefunden oder kein Zugriff.", "nocourse")
+        return courses[0]
 
     def course_module(self, cmid):
         return self.call("core_course_get_course_module", cmid=cmid)["cm"]
@@ -183,6 +223,11 @@ class Moodle:
     def submission_status(self, assignid):
         return self.call("mod_assign_get_submission_status", assignid=assignid)
 
+    def submission_state(self, assignid):
+        attempt = self.submission_status(assignid).get("lastattempt") or {}
+        sub = attempt.get("teamsubmission") or attempt.get("submission") or {}
+        return state_label(sub.get("status"))
+
     # --- Dateien ---------------------------------------------------------
 
     def _authed(self, url):
@@ -203,16 +248,40 @@ class Moodle:
         if target.exists() and target.stat().st_mtime >= timemodified:
             return target
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(target.suffix + ".part")
         # Das Token nur an Moodle schicken, nie an fremde Server (Bilder in Beschreibungen)
         r = request(self._authed(fileurl), timeout=60)
-        with open(tmp, "wb") as f:
-            while chunk := r.read(1 << 16):
-                f.write(chunk)
-        tmp.rename(target)
+        fd, tmp = tempfile.mkstemp(dir=target.parent, suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                head = chunk = r.read(1 << 16)
+                while chunk:
+                    f.write(chunk)
+                    chunk = r.read(1 << 16)
+            self._check_error(r, head)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        # Aus der alten Fassung gerenderte Vorschauen verwerfen
+        shutil.rmtree(target.parent / f".{target.name}.seiten", ignore_errors=True)
+        Path(f"{target}.tui.png").unlink(missing_ok=True)
         if timemodified:
             os.utime(target, (timemodified, timemodified))
         return target
+
+    @staticmethod
+    def _check_error(r, head):
+        """Moodle meldet Dateifehler als JSON mit HTTP 200 – nicht als Datei speichern."""
+        if "json" not in (r.headers.get_content_type() or ""):
+            return
+        try:
+            data = json.loads(head)
+        except ValueError:
+            return
+        if isinstance(data, dict) and "errorcode" in data and ("error" in data or "exception" in data):
+            code = data.get("errorcode", "")
+            cls = NotLoggedIn if code == "invalidtoken" else MoodleError
+            raise cls(data.get("error") or data.get("message") or "Download-Fehler", code)
 
     def image(self, url):
         """Bild aus einer Beschreibung in den Cache laden; gibt den Pfad zurück."""

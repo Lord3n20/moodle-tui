@@ -10,7 +10,10 @@ import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import ui
-from .api import CACHE_DIR, SITE, STATE_DIR, Moodle, MoodleError, NotLoggedIn
+from .api import CACHE_DIR, SITE, STATE_DIR, Moodle, MoodleError, NotLoggedIn, file_cache_path, state_label
+from .grades import grade_doc
+from .search import SearchMixin
+from .sync import sync_courses, sync_dir
 from .chat import ChatMixin
 from .util import Doc, fmt_size, fmt_time, html_lines
 
@@ -100,9 +103,7 @@ class DetailMixin:
     # ----- Laden im Hintergrund (läuft in eigenem Thread)
 
     def fetch_file(self, f):
-        path = (f.get("filepath") or "/").strip("/")
-        folder = str(self.course["id"]) if hasattr(self, "course") else "links"
-        target = CACHE_DIR / "files" / folder / path / f["filename"]
+        target = file_cache_path(self.course["id"] if hasattr(self, "course") else "links", f)
         return self.app.api.download(f["fileurl"], target, f.get("timemodified") or 0)
 
     def ask_open_file(self, f):
@@ -184,20 +185,25 @@ class DetailMixin:
 # --------------------------------------------------------------------------- Übersicht
 
 
-class HomeScreen(DetailMixin, ui.Screen):
+class HomeScreen(SearchMixin, DetailMixin, ui.Screen):
     bindings = [
         ("r", "Neu laden", "refresh"),
         ("o", "Im Browser", "open_browser"),
+        ("/", "Suchen", "search"),
+        ("n", None, "search_next"),
+        ("s", "Kurs laden", "sync"),
         ("c", "Claude fragen", "chat"),
         ("q", "Beenden", "quit"),
     ]
-    TABS = ("Fristen", "Mitteilungen")
+    TABS = ("Fristen", "Mitteilungen", "Noten")
 
     def mount(self):
         self.courses, self.events, self.notes = [], [], []
+        self.grades, self.status = {}, {}
         self.course_list = ui.ListView(on_select=self.open_course)
-        self.tables = [ui.ListView(lambda i: self.show_row(), self.open_deadline, ["Fällig", "Kurs", "Aufgabe"], False),
-                       ui.ListView(lambda i: self.show_row(), self.open_notification, ["", "Datum", "Betreff"], False)]
+        self.tables = [ui.ListView(lambda i: self.show_row(), self.open_deadline, ["Fällig", "Kurs", "", "Aufgabe"], False),
+                       ui.ListView(lambda i: self.show_row(), self.open_notification, ["", "Datum", "Betreff"], False),
+                       ui.ListView(lambda i: self.show_row(), self.open_grades, ["Note", "Kurs"], False)]
         self.detail = ui.TextView()
         self.tab, self.unread, self.tab_hits = 0, 0, []
         self.focus = self.course_list
@@ -240,7 +246,7 @@ class HomeScreen(DetailMixin, ui.Screen):
 
     def key(self, k):
         if self.focus is self.table and k in ("left", "right"):
-            self.switch_tab(1 - self.tab)
+            self.switch_tab((self.tab + (1 if k == "right" else -1)) % len(self.TABS))
         else:
             super().key(k)
 
@@ -262,26 +268,78 @@ class HomeScreen(DetailMixin, ui.Screen):
             self.app.post(self.show_deadlines, events)
             notes = api.notifications()
             self.app.post(self.show_notifications, notes)
-            contents = {}
-
-            def fetch(c):
-                try:
-                    contents[c["id"]] = api.course_contents(c["id"])
-                except MoodleError as e:
-                    contents[c["id"]] = e
-
-            threads = [threading.Thread(target=fetch, args=(c,)) for c in courses]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-            for value in contents.values():
-                if isinstance(value, MoodleError):
-                    raise value
-            new_counts = {cid: len(self.app.seen.new_modules(cid, secs)) for cid, secs in contents.items()}
-            self.app.post(self.show_courses, courses, new_counts)
         except MoodleError as e:
             self.app.post(self.app.fail, e)
+            return
+        self.app.thread(self.load_status, events)
+        self.app.thread(self.load_grades)
+        contents = {}
+
+        def fetch(c):
+            try:
+                contents[c["id"]] = api.course_contents(c["id"])
+            except MoodleError as e:
+                contents[c["id"]] = e
+
+        threads = [threading.Thread(target=fetch, args=(c,)) for c in courses]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        # Ein gesperrter Kurs darf die Neu-Zähler der anderen nicht verwerfen
+        errors = [v for v in contents.values() if isinstance(v, MoodleError)]
+        new_counts = {cid: len(self.app.seen.new_modules(cid, secs))
+                      for cid, secs in contents.items() if not isinstance(secs, MoodleError)}
+        self.app.post(self.show_courses, courses, new_counts)
+        if errors:
+            self.app.post(self.app.fail, errors[0])
+
+    def load_status(self, events):
+        status = {}
+        for ev in events:
+            if ev.get("modulename") == "assign" and ev.get("instance"):
+                try:
+                    status[ev["instance"]] = self.app.api.submission_state(ev["instance"])
+                except MoodleError:
+                    pass
+        self.app.post(self.show_status, status)
+
+    def show_status(self, status):
+        self.status = status
+        self.show_deadlines(self.events)
+
+    def load_grades(self):
+        try:
+            grades = self.app.api.course_grades()
+        except MoodleError as e:
+            self.app.post(self.app.notify, f"Noten: {e}", True)
+            return
+        self.app.post(self.show_grades, grades)
+
+    def show_grades(self, grades):
+        self.grades = grades
+        self.fill_grades()
+        if self.tab == 2:
+            self.show_row()
+
+    def fill_grades(self):
+        self.tables[2].set_rows([[[(txt(self.grades.get(c["id"], "-")), "")], [(txt(c["shortname"]), "")]]
+                                 for c in self.courses])
+
+    def open_grades(self, i):
+        self.focus = self.detail
+
+    def load_grade_items(self, token, course):
+        try:
+            items = self.app.api.grade_items(course["id"])
+        except MoodleError as e:
+            self.app.post(self.show, Doc().para(f"Fehler: {e}", "e"), token)
+            return
+        self.app.post(self.show, grade_doc(course, items), token)
+
+    def sync(self):
+        if self.course_list.cursor < len(self.courses):
+            self.app.sync_course(self.courses[self.course_list.cursor])
 
     def show_courses(self, courses, new_counts):
         self.courses = courses
@@ -290,6 +348,7 @@ class HomeScreen(DetailMixin, ui.Screen):
             n = new_counts.get(c["id"], 0)
             rows.append([[(txt(c["shortname"]), "")] + ([(f"  {NEW} {n}", "n")] if n else [])])
         self.course_list.set_rows(rows)
+        self.fill_grades()
 
     def show_deadlines(self, events):
         self.events = events
@@ -297,7 +356,8 @@ class HomeScreen(DetailMixin, ui.Screen):
         for ev in events:
             due = (fmt_time(ev["timesort"], relative=True), "e" if ev["timesort"] - time.time() < 2 * 86400 else "")
             course = txt(ev["course"]["shortname"]) if ev.get("course") else ""
-            rows.append([[due], [(course, "")], [(txt(ev["name"]), "")]])
+            mark = self.status.get(ev.get("instance"), "") if ev.get("modulename") == "assign" else ""
+            rows.append([[due], [(course, "")], [(mark.split(" ")[0], "")], [(txt(ev["name"]), "")]])
         self.tables[0].set_rows(rows)
         if not events and self.tab == 0:
             self.show(Doc().text("Keine anstehenden Fristen.", "i"))
@@ -316,11 +376,18 @@ class HomeScreen(DetailMixin, ui.Screen):
         """Zeigt die markierte Zeile der sichtbaren Tabelle im Detailbereich."""
         row = self.table.cursor
         doc = Doc()
+        if self.tab == 2:
+            if row < len(self.courses):
+                c = self.courses[row]
+                self.load(txt(c["shortname"]), self.load_grade_items, c)
+            return
         if self.tab == 0 and row < len(self.events):
             ev = self.events[row]
             course = ev.get("course", {}).get("fullname", "")
             doc.heading(ev["name"]).gap()
             doc.line((course, "b"), (f" · fällig {fmt_time(ev['timesort'], relative=True)}", ""))
+            if ev.get("modulename") == "assign" and ev.get("instance") in self.status:
+                doc.text(f"Status: {self.status[ev['instance']]}")
             doc.html(ev.get("description"))
             doc.para("Enter: im Kurs zeigen · o: im Browser", HINT)
         elif self.tab == 1 and row < len(self.notes):
@@ -367,7 +434,7 @@ class HomeScreen(DetailMixin, ui.Screen):
         if self.course_list.cursor < len(self.courses):
             c = self.courses[self.course_list.cursor]
             parts.append(f"Markierter Kurs: {txt(c['shortname'])} (Kurs-ID {c['id']}).")
-        items = self.events if self.tab == 0 else self.notes
+        items = [self.events, self.notes, []][self.tab]
         if self.table.cursor < len(items):
             item = items[self.table.cursor]
             parts.append(f"Markierte {'Frist' if self.tab == 0 else 'Mitteilung'}: "
@@ -378,6 +445,10 @@ class HomeScreen(DetailMixin, ui.Screen):
         if self.focus is self.course_list:
             if self.course_list.cursor < len(self.courses):
                 self.app.ask_external(self.courses[self.course_list.cursor]["viewurl"])
+            return
+        if self.tab == 2:
+            if self.table.cursor < len(self.courses):
+                self.app.ask_external(f"{SITE}/grade/report/user/index.php?id={self.courses[self.table.cursor]['id']}")
             return
         items = self.events if self.tab == 0 else self.notes
         if self.table.cursor < len(items):
@@ -390,10 +461,13 @@ class HomeScreen(DetailMixin, ui.Screen):
 # --------------------------------------------------------------------------- Kursansicht
 
 
-class CourseScreen(DetailMixin, ui.Screen):
+class CourseScreen(SearchMixin, DetailMixin, ui.Screen):
     bindings = [
         ("escape,backspace", "Zurück", "back"),
         ("o", "Extern öffnen", "open_browser"),
+        ("/", "Suchen", "search"),
+        ("n", None, "search_next"),
+        ("s", "Alles laden", "sync"),
         ("c", "Claude fragen", "chat"),
         ("a", "Alles gesehen", "mark_all"),
         ("r", "Neu laden", "refresh"),
@@ -619,6 +693,9 @@ class CourseScreen(DetailMixin, ui.Screen):
                 text += f" Diskussion: {data['discussion']['name']}."
         return text
 
+    def sync(self):
+        self.app.sync_course(self.course)
+
     def mark_all(self):
         for sec in self.sections:
             for m in sec.get("modules", []):
@@ -659,6 +736,7 @@ class CourseScreen(DetailMixin, ui.Screen):
     def load_assignment(self, token, m):
         a = self.assignments.get(m["id"])
         if not a:
+            self.app.post(self.show, self.module_doc(m).para("Keine Details verfügbar – o: im Browser.", HINT), token)
             return
         doc = Doc().heading(txt(a["name"])).gap()
         if a.get("allowsubmissionsfromdate"):
@@ -670,9 +748,7 @@ class CourseScreen(DetailMixin, ui.Screen):
         try:
             status = self.app.api.submission_status(a["id"])
             sub = (status.get("lastattempt") or {}).get("submission") or {}
-            state = {"submitted": "✅ abgegeben", "draft": "✏ Entwurf", "new": "❌ nicht abgegeben"}.get(
-                sub.get("status"), sub.get("status", "–"))
-            doc.text(f"Status: {state}")
+            doc.text(f"Status: {state_label(sub.get('status'))}")
             grade = (status.get("feedback") or {}).get("gradefordisplay")
             if grade:
                 doc.text("Bewertung: " + Doc().html(grade).plain())
@@ -751,6 +827,7 @@ class MoodleApp(ChatMixin, ui.App):
         super().__init__()
         self.api = Moodle()
         self.seen = Seen()
+        self.syncing = False
         self.error = None
         self.init_chat()
         self.images = ui.TextView.images = ui.Images(self, self.api.image)
@@ -829,11 +906,37 @@ class MoodleApp(ChatMixin, ui.App):
         cm = self.api.course_module(cmid)
         self.post(self.goto_course, cm["course"], cmid)
 
+    def sync_course(self, course):
+        if self.syncing:
+            self.notify("Es wird schon geladen …")
+            return
+        self.syncing = True
+        self.notify(f"Lade Dateien von {txt(course['shortname'])} …")
+
+        def work():
+            try:
+                new, errors = sync_courses(self.api, [course], lambda text: self.post(self.notify, text, False, 2))
+                if errors:
+                    self.post(self.notify, f"{len(errors)} Fehler: {errors[0]}", True)
+                self.post(self.notify, f"{new} neue Dateien in {sync_dir()}", False, 8)
+            finally:
+                self.syncing = False
+
+        self.thread(work)
+
     def quit(self):
         self.exit()
 
     def back(self):
         self.pop()
+
+    def thread(self, fn, *args):
+        def run(*a):
+            try:
+                fn(*a)
+            except NotLoggedIn as e:
+                self.post(self.fail, e)
+        super().thread(run, *args)
 
     def fail(self, e):
         if isinstance(e, NotLoggedIn):
