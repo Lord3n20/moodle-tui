@@ -186,6 +186,10 @@ class Moodle:
     # --- Dateien ---------------------------------------------------------
 
     def _authed(self, url):
+        """Token anhängen – nur an https-URLs von Moodle selbst, alles andere bleibt unverändert."""
+        parts = urlsplit(url)
+        if parts.scheme != "https" or parts.netloc != urlsplit(SITE).netloc:
+            return url
         if "/webservice/" not in url:
             url = url.replace("/pluginfile.php", "/webservice/pluginfile.php", 1)
         return url + ("&" if "?" in url else "?") + urlencode({"token": self.token})
@@ -201,7 +205,7 @@ class Moodle:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(target.suffix + ".part")
         # Das Token nur an Moodle schicken, nie an fremde Server (Bilder in Beschreibungen)
-        r = request(self._authed(fileurl) if fileurl.startswith(SITE) else fileurl, timeout=60)
+        r = request(self._authed(fileurl), timeout=60)
         with open(tmp, "wb") as f:
             while chunk := r.read(1 << 16):
                 f.write(chunk)
